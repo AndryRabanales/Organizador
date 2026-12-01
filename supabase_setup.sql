@@ -164,3 +164,32 @@ create policy "Users can delete their own goal checks" on public.goal_checks
 -- Realtime: other devices refresh when goals or their marks change
 alter publication supabase_realtime add table public.goals;
 alter publication supabase_realtime add table public.goal_checks;
+
+-- 9. GOAL NOTES (plain-text note per goal per day: "what I actually did")
+-- Kept apart from goal_checks so that unchecking a goal never deletes what was written.
+create table if not exists public.goal_notes (
+  goal_id uuid not null references public.goals(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  day date not null, -- the user's local calendar day
+  note text not null,
+  updated_at timestamp with time zone not null default timezone('utc'::text, now()),
+  primary key (goal_id, day)
+);
+
+create index if not exists goal_notes_user_day_idx on public.goal_notes(user_id, day);
+
+alter table public.goal_notes enable row level security;
+
+create policy "Users can view their own goal notes" on public.goal_notes
+  for select using ((select auth.uid()) = user_id);
+
+create policy "Users can insert their own goal notes" on public.goal_notes
+  for insert with check ((select auth.uid()) = user_id);
+
+create policy "Users can update their own goal notes" on public.goal_notes
+  for update using ((select auth.uid()) = user_id);
+
+create policy "Users can delete their own goal notes" on public.goal_notes
+  for delete using ((select auth.uid()) = user_id);
+
+alter publication supabase_realtime add table public.goal_notes;

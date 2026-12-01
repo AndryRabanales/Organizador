@@ -52,12 +52,12 @@ function monthRange(monthKey: string): { from: string; to: string } {
     return { from: `${monthKey}-01`, to: `${monthKey}-${String(lastDay).padStart(2, '0')}` };
 }
 
-/** Marks whose day falls outside [from, to] (the day is the last 10 characters of the key). */
-function checksOutside(checks: Record<string, true>, from: string, to: string): Record<string, true> {
-    const kept: Record<string, true> = {};
-    Object.keys(checks).forEach(key => {
+/** Per-day entries (marks or notes) whose day falls outside [from, to]; the day is the last 10 characters of the key. */
+function checksOutside<T>(entries: Record<string, T>, from: string, to: string): Record<string, T> {
+    const kept: Record<string, T> = {};
+    Object.keys(entries).forEach(key => {
         const day = key.slice(-10);
-        if (day < from || day > to) kept[key] = true;
+        if (day < from || day > to) kept[key] = entries[key];
     });
     return kept;
 }
@@ -110,11 +110,62 @@ export interface ScheduleBlock {
     label_id: string;
 }
 
+/**
+ * An extra schedule besides the main one (for example another person's week).
+ * The main schedule is implicit: it has no row and its id is null everywhere.
+ */
+export interface ExtraSchedule {
+    id: string;
+    name: string;
+    createdAt: string;
+}
+
+/** Blocks and notes of one schedule. */
+export interface ScheduleData {
+    blocks: ScheduleBlock[];
+    notes: Record<string, string>;
+}
+
+export const MAIN_SCHEDULE_KEY = 'main';
+
+/** Key of a schedule inside maps: its id, or MAIN_SCHEDULE_KEY for the main one. */
+export function scheduleKey(id: string | null): string {
+    return id ?? MAIN_SCHEDULE_KEY;
+}
+
+/** Key of a note in the instance_notes table: notes of an extra schedule are prefixed with "<schedule id>:". */
+function dbNoteKey(scheduleId: string | null, key: string): string {
+    return scheduleId ? `${scheduleId}:${key}` : key;
+}
+
+/** Removes a label's blocks from one schedule, together with the notes that lived inside them. */
+function stripLabel(data: ScheduleData, labelId: string): ScheduleData & { removedNoteKeys: string[] } {
+    const removedBlocks = data.blocks.filter(b => b.label_id === labelId);
+    if (removedBlocks.length === 0) return { ...data, removedNoteKeys: [] };
+    const notes = { ...data.notes };
+    const removedNoteKeys: string[] = [];
+    Object.keys(notes).forEach(noteKey => {
+        const dashIdx = noteKey.indexOf('-');
+        const nDay = parseInt(noteKey.substring(0, dashIdx));
+        const nMin = parseInt(noteKey.substring(dashIdx + 1));
+        const inside = removedBlocks.some(b =>
+            b.day_index === nDay && nMin >= b.start_minute && nMin < b.start_minute + b.duration_minutes
+        );
+        if (inside) {
+            removedNoteKeys.push(noteKey);
+            delete notes[noteKey];
+        }
+    });
+    return { blocks: data.blocks.filter(b => b.label_id !== labelId), notes, removedNoteKeys };
+}
+
 /** Unsaved schedule-related edits, kept in localStorage so a reload / re-login does not lose them. */
 export interface Draft {
     config: CalendarConfig;
     rawBlocks: ScheduleBlock[];
     rawNotes: Record<string, string>;
+    /** Schedule the blocks and notes belong to (missing or null = main). */
+    scheduleId?: string | null;
     savedAt: number;
 }
 
@@ -124,6 +175,14 @@ interface CalendarState {
     schedule: Record<string, string>;
     rawBlocks: ScheduleBlock[];
     rawNotes: Record<string, string>;
+    /** Display name of the main schedule (null = the app's default name). */
+    mainScheduleName: string | null;
+    /** Schedules created besides the main one. */
+    extraSchedules: ExtraSchedule[];
+    /** Schedule on screen and being edited (null = main). rawBlocks / rawNotes always belong to it. */
+    activeScheduleId: string | null;
+    /** Blocks and notes of every schedule that is NOT the active one, keyed with scheduleKey(). */
+    otherSchedules: Record<string, ScheduleData>;
     labels: CustomLabel[];
     instanceNotes: Record<string, string>; // "day-slot" -> note
     dailyNotes: string;
@@ -131,7 +190,9 @@ interface CalendarState {
     goals: Goal[];
     /** Done marks, keyed with goalCheckKey(goalId, day). Only the months in loadedGoalMonths are complete. */
     goalChecks: Record<string, true>;
-    /** Months (YYYY-MM) whose marks have been fetched from the server. */
+    /** Plain-text note of a goal on a day ("what I did"), keyed with goalCheckKey(goalId, day). */
+    goalNotes: Record<string, string>;
+    /** Months (YYYY-MM) whose marks and notes have been fetched from the server. */
     loadedGoalMonths: string[];
     isLoading: boolean; // Loading state
     isSaving: boolean;
@@ -152,6 +213,15 @@ interface CalendarState {
     updateCell: (dayIndex: number, slotIndex: number, labelId: ActivityType) => void;
     setCellsBatch: (cells: { day: number, slot: number }[], labelId: ActivityType) => void;
     clearSchedule: () => void;
+
+    // Schedules (main + extras)
+    setActiveSchedule: (id: string | null) => void;
+    /** Creates an empty extra schedule and returns its id. */
+    addSchedule: (name: string) => string;
+    /** Renames a schedule; id null renames the main one. */
+    renameSchedule: (id: string | null, name: string) => void;
+    /** Deletes an extra schedule with all of its blocks and notes. */
+    removeSchedule: (id: string) => void;
 
     // Async Actions
     fetchData: (opts?: { silent?: boolean }) => Promise<void>;
@@ -185,6 +255,8 @@ interface CalendarState {
     removeGoal: (id: string) => void;
     /** Marks the goal as done on the given local day, or removes the mark if it is already there. */
     toggleGoalCheck: (id: string, dayKey: string) => void;
+    /** Saves the note of a goal on a day; an empty note removes it. */
+    setGoalNote: (id: string, dayKey: string, note: string) => void;
     /** Fetches the marks of a month (YYYY-MM) that has not been loaded yet. */
     loadGoalChecksForMonth: (monthKey: string) => Promise<void>;
 
@@ -281,7 +353,25 @@ function toRpcBlocks(blocks: ScheduleBlock[]) {
 }
 
 /** Tables whose changes on another device must refresh this one. */
-const SYNCED_TABLES = ['calendar_config', 'labels', 'schedule_entries', 'instance_notes', 'stories', 'goals', 'goal_checks'] as const;
+const SYNCED_TABLES = ['calendar_config', 'labels', 'schedule_entries', 'instance_notes', 'stories', 'goals', 'goal_checks', 'goal_notes', 'schedules'] as const;
+
+/** Goal notes between two days (inclusive), paged like fetchGoalChecks. */
+async function fetchGoalNotes(fromDay: string, toDay: string): Promise<Record<string, string>> {
+    const PAGE = 1000;
+    const notes: Record<string, string> = {};
+    for (let offset = 0; ; offset += PAGE) {
+        const { data } = must(await supabase.from('goal_notes')
+            .select('goal_id, day, note')
+            .gte('day', fromDay)
+            .lte('day', toDay)
+            .order('day', { ascending: true })
+            .order('goal_id', { ascending: true })
+            .range(offset, offset + PAGE - 1));
+        (data ?? []).forEach(row => { notes[goalCheckKey(row.goal_id, row.day)] = row.note; });
+        if (!data || data.length < PAGE) break;
+    }
+    return notes;
+}
 
 /** Done marks between two days (inclusive), read in pages because PostgREST caps a response at 1000 rows. */
 async function fetchGoalChecks(fromDay: string, toDay: string): Promise<Record<string, true>> {
@@ -362,7 +452,7 @@ function optimizeBlocks(blocks: ScheduleBlock[]) {
 }
 
 // Declared before the store: persist() calls partialize synchronously while hydrating.
-let lastConfirmedSnapshot: Pick<CalendarState, 'config' | 'schedule' | 'rawBlocks' | 'labels' | 'rawNotes' | 'instanceNotes' | 'stories' | 'goals' | 'goalChecks' | 'isLocked' | 'dailyNotes'> | null = null;
+let lastConfirmedSnapshot: Pick<CalendarState, 'config' | 'schedule' | 'rawBlocks' | 'mainScheduleName' | 'extraSchedules' | 'activeScheduleId' | 'otherSchedules' | 'labels' | 'rawNotes' | 'instanceNotes' | 'stories' | 'goals' | 'goalChecks' | 'goalNotes' | 'isLocked' | 'dailyNotes'> | null = null;
 
 export const useCalendarStore = create<CalendarState>()(
     persist(
@@ -377,12 +467,17 @@ export const useCalendarStore = create<CalendarState>()(
             schedule: {},
             rawBlocks: [],
             rawNotes: {},
+            mainScheduleName: null,
+            extraSchedules: [],
+            activeScheduleId: null,
+            otherSchedules: {},
             instanceNotes: {},
             dailyNotes: '',
             labels: DEFAULT_LABELS,
             stories: [],
             goals: [],
             goalChecks: {},
+            goalNotes: {},
             loadedGoalMonths: [],
             isLocked: true, // Default to true (Viewing Mode)
             isLoading: true, // Start as true
@@ -410,6 +505,7 @@ export const useCalendarStore = create<CalendarState>()(
                     const { data: configData } = must(await supabase.from('calendar_config').select('*').maybeSingle());
                     const { data: labelsData, error: lError } = must(await supabase.from('labels').select('*'));
                     const { data: scheduleData } = must(await supabase.from('schedule_entries').select('*'));
+                    const { data: schedulesData } = must(await supabase.from('schedules').select('*').order('created_at', { ascending: true }));
                     const { data: notesData } = must(await supabase.from('instance_notes').select('*'));
                     const { data: storiesData } = must(await supabase.from('stories').select('*'));
                     const { data: goalsData } = must(await supabase.from('goals').select('*').order('created_at', { ascending: true }));
@@ -421,6 +517,7 @@ export const useCalendarStore = create<CalendarState>()(
                     const recentFrom = monthRange(previousMonth).from;
                     const recentTo = monthRange(currentMonth).to;
                     const recentChecks = await fetchGoalChecks(recentFrom, recentTo);
+                    const recentNotes = await fetchGoalNotes(recentFrom, recentTo);
 
                     if (lError) throw lError;
 
@@ -468,22 +565,52 @@ export const useCalendarStore = create<CalendarState>()(
                         }
                     }
 
-                    // Map Raw Blocks
-                    const newRawBlocks: ScheduleBlock[] = scheduleData?.map((entry: any) => ({
-                        day_index: entry.day_index,
-                        start_minute: entry.start_minute, // Assuming backend now stores absolute start_minute!
-                        duration_minutes: entry.duration_minutes,
-                        label_id: entry.label_id
-                    })) || [];
+                    // Extra schedules. The active one must still exist; otherwise fall back to the main schedule.
+                    const newExtraSchedules: ExtraSchedule[] = (schedulesData ?? []).map((s) => ({
+                        id: s.id,
+                        name: s.name,
+                        createdAt: s.created_at
+                    }));
+                    const knownKeys = [MAIN_SCHEDULE_KEY, ...newExtraSchedules.map(s => s.id)];
+                    const wantedActive = get().activeScheduleId;
+                    const newActiveId = wantedActive && knownKeys.includes(wantedActive) ? wantedActive : null;
 
-                    // Optimize blocks on load
-                    const optimizedBlocks = optimizeBlocks(newRawBlocks);
-
-                    // Map Raw Notes
-                    const newRawNotes: Record<string, string> = {};
-                    notesData?.forEach((note: any) => {
-                        newRawNotes[note.key] = note.content;
+                    // Blocks, grouped per schedule (schedule_id NULL = main)
+                    const blocksBySchedule: Record<string, ScheduleBlock[]> = {};
+                    scheduleData?.forEach((entry: any) => {
+                        const key = scheduleKey(entry.schedule_id ?? null);
+                        if (!blocksBySchedule[key]) blocksBySchedule[key] = [];
+                        blocksBySchedule[key].push({
+                            day_index: entry.day_index,
+                            start_minute: entry.start_minute, // absolute minute of the day
+                            duration_minutes: entry.duration_minutes,
+                            label_id: entry.label_id
+                        });
                     });
+
+                    // Notes, grouped per schedule (keys of extra schedules carry a "<schedule id>:" prefix)
+                    const notesBySchedule: Record<string, Record<string, string>> = {};
+                    notesData?.forEach((note: any) => {
+                        const sep = note.key.indexOf(':');
+                        const key = sep === -1 ? MAIN_SCHEDULE_KEY : note.key.slice(0, sep);
+                        if (!notesBySchedule[key]) notesBySchedule[key] = {};
+                        notesBySchedule[key][sep === -1 ? note.key : note.key.slice(sep + 1)] = note.content;
+                    });
+
+                    const allSchedules: Record<string, ScheduleData> = {};
+                    knownKeys.forEach(key => {
+                        allSchedules[key] = {
+                            blocks: optimizeBlocks(blocksBySchedule[key] ?? []),
+                            notes: notesBySchedule[key] ?? {}
+                        };
+                    });
+
+                    // The active schedule is the one the editing code works on
+                    const activeKey = scheduleKey(newActiveId);
+                    const optimizedBlocks = allSchedules[activeKey].blocks;
+                    const newRawNotes = allSchedules[activeKey].notes;
+                    const newOtherSchedules = { ...allSchedules };
+                    delete newOtherSchedules[activeKey];
 
                     // Derive Schedule and InstanceNotes
                     const { schedule: newSchedule, instanceNotes: newInstanceNotes } = generateUIState(newConfig, optimizedBlocks, newRawNotes);
@@ -510,7 +637,9 @@ export const useCalendarStore = create<CalendarState>()(
                     if (!silent) {
                         const draft = readDraft();
                         if (draft) {
-                            if (draftMatches(draft, newConfig, optimizedBlocks, newRawNotes)) clearDraft();
+                            // Compare against the schedule the draft was written for (it may have been deleted since)
+                            const draftTarget = allSchedules[scheduleKey(draft.scheduleId ?? null)];
+                            if (!draftTarget || draftMatches(draft, newConfig, draftTarget.blocks, draftTarget.notes)) clearDraft();
                             else pendingDraft = draft;
                         }
                     }
@@ -520,6 +649,10 @@ export const useCalendarStore = create<CalendarState>()(
                         labels: newLabels,
                         rawBlocks: optimizedBlocks,
                         rawNotes: newRawNotes,
+                        mainScheduleName: configData?.main_schedule_name ?? null,
+                        extraSchedules: newExtraSchedules,
+                        activeScheduleId: newActiveId,
+                        otherSchedules: newOtherSchedules,
                         schedule: newSchedule,
                         instanceNotes: newInstanceNotes,
                         stories: newStories,
@@ -534,6 +667,9 @@ export const useCalendarStore = create<CalendarState>()(
                         goalChecks: silent
                             ? { ...checksOutside(state.goalChecks, recentFrom, recentTo), ...recentChecks }
                             : recentChecks,
+                        goalNotes: silent
+                            ? { ...checksOutside(state.goalNotes, recentFrom, recentTo), ...recentNotes }
+                            : recentNotes,
                         loadedGoalMonths: [previousMonth, currentMonth],
                         isLoading: false,
                         isLocked: silent ? state.isLocked : true, // Force viewing mode on a full load only
@@ -555,6 +691,16 @@ export const useCalendarStore = create<CalendarState>()(
             restoreDraft: () => {
                 const draft = get().pendingDraft;
                 if (!draft) return;
+
+                // The draft belongs to one schedule: bring that one on screen before applying it.
+                const targetId = draft.scheduleId ?? null;
+                get().setActiveSchedule(targetId);
+                if (get().activeScheduleId !== targetId) {
+                    clearDraft();
+                    set({ pendingDraft: null });
+                    return;
+                }
+
                 const blocks = optimizeBlocks(draft.rawBlocks);
                 const notes = { ...draft.rawNotes };
                 const config = { ...draft.config };
@@ -579,10 +725,116 @@ export const useCalendarStore = create<CalendarState>()(
                             step_minutes: config.stepMinutes,
                             updated_at: new Date().toISOString()
                         }, { onConflict: 'user_id' }));
-                        // Full atomic replace of blocks + notes with what the draft holds.
-                        must(await supabase.rpc('replace_schedule', { blocks: toRpcBlocks(blocks), notes }));
+                        // Full atomic replace of that schedule's blocks + notes with what the draft holds.
+                        must(await supabase.rpc('save_schedule', { p_schedule_id: targetId, blocks: toRpcBlocks(blocks), notes }));
                     }]
                 }));
+            },
+
+            setActiveSchedule: (id) => {
+                set((state) => {
+                    if (id === state.activeScheduleId) return {};
+                    if (id !== null && !state.extraSchedules.some(s => s.id === id)) return {};
+
+                    // Park the schedule that was on screen and bring the other one in.
+                    const otherSchedules = { ...state.otherSchedules };
+                    otherSchedules[scheduleKey(state.activeScheduleId)] = { blocks: state.rawBlocks, notes: state.rawNotes };
+                    const next = otherSchedules[scheduleKey(id)] ?? { blocks: [], notes: {} };
+                    delete otherSchedules[scheduleKey(id)];
+                    const { schedule, instanceNotes } = generateUIState(state.config, next.blocks, next.notes);
+
+                    return {
+                        activeScheduleId: id,
+                        otherSchedules,
+                        rawBlocks: next.blocks,
+                        rawNotes: next.notes,
+                        schedule,
+                        instanceNotes
+                    };
+                });
+            },
+
+            addSchedule: (name) => {
+                const newSchedule: ExtraSchedule = {
+                    id: crypto.randomUUID(),
+                    name: name.trim() || 'Horario',
+                    createdAt: new Date().toISOString()
+                };
+                set((state) => ({
+                    extraSchedules: [...state.extraSchedules, newSchedule],
+                    otherSchedules: { ...state.otherSchedules, [newSchedule.id]: { blocks: [], notes: {} } },
+                    hasUnsavedChanges: true,
+                    pendingOps: [...state.pendingOps, async () => {
+                        const userId = await requireUserId();
+                        must(await supabase.from('schedules').insert({
+                            id: newSchedule.id,
+                            user_id: userId,
+                            name: newSchedule.name,
+                            created_at: newSchedule.createdAt
+                        }));
+                    }]
+                }));
+                return newSchedule.id;
+            },
+
+            renameSchedule: (id, name) => {
+                const trimmed = name.trim();
+                if (!trimmed) return;
+                set((state) => {
+                    if (id === null) {
+                        if (state.mainScheduleName === trimmed) return {};
+                        const config = state.config;
+                        return {
+                            mainScheduleName: trimmed,
+                            hasUnsavedChanges: true,
+                            pendingOps: [...state.pendingOps, async () => {
+                                const userId = await requireUserId();
+                                // The whole row is sent: if it does not exist yet, it must not be created with default hours.
+                                must(await supabase.from('calendar_config').upsert({
+                                    user_id: userId,
+                                    start_hour: config.startHour,
+                                    start_minute: config.startMinute,
+                                    end_hour: config.endHour,
+                                    end_minute: config.endMinute,
+                                    step_minutes: config.stepMinutes,
+                                    main_schedule_name: trimmed,
+                                    updated_at: new Date().toISOString()
+                                }, { onConflict: 'user_id' }));
+                            }]
+                        };
+                    }
+                    const current = state.extraSchedules.find(s => s.id === id);
+                    if (!current || current.name === trimmed) return {};
+                    return {
+                        extraSchedules: state.extraSchedules.map(s => s.id === id ? { ...s, name: trimmed } : s),
+                        hasUnsavedChanges: true,
+                        pendingOps: [...state.pendingOps, async () => {
+                            await requireUserId();
+                            must(await supabase.from('schedules').update({ name: trimmed }).eq('id', id));
+                        }]
+                    };
+                });
+            },
+
+            removeSchedule: (id) => {
+                // Never leave a deleted schedule on screen
+                if (get().activeScheduleId === id) get().setActiveSchedule(null);
+                set((state) => {
+                    if (!state.extraSchedules.some(s => s.id === id)) return {};
+                    const otherSchedules = { ...state.otherSchedules };
+                    delete otherSchedules[id];
+                    return {
+                        extraSchedules: state.extraSchedules.filter(s => s.id !== id),
+                        otherSchedules,
+                        hasUnsavedChanges: true,
+                        pendingOps: [...state.pendingOps, async () => {
+                            const userId = await requireUserId();
+                            // Its blocks go with it (on delete cascade); its notes are keyed by prefix.
+                            must(await supabase.from('instance_notes').delete().eq('user_id', userId).like('key', `${id}:%`));
+                            must(await supabase.from('schedules').delete().eq('id', id));
+                        }]
+                    };
+                });
             },
 
             discardDraft: () => {
@@ -797,6 +1049,7 @@ export const useCalendarStore = create<CalendarState>()(
                 // Snapshot deletedNoteKeys for the async closure
                 const keysToDelete = [...deletedNoteKeys];
                 const blocksSnapshot = newRawBlocks;
+                const scheduleId = get().activeScheduleId; // the schedule these blocks belong to
 
                 set((state) => ({
                     rawBlocks: newRawBlocks,
@@ -806,9 +1059,10 @@ export const useCalendarStore = create<CalendarState>()(
                     hasUnsavedChanges: true,
                     pendingOps: [...state.pendingOps, async () => {
                         await requireUserId();
-                        // Single transaction on the server (replace_schedule): the old rows are only gone
+                        // Single transaction on the server (save_schedule): the old rows are only gone
                         // once the new ones are in, so a failure can never leave the schedule empty.
-                        must(await supabase.rpc('replace_schedule', {
+                        must(await supabase.rpc('save_schedule', {
+                            p_schedule_id: scheduleId,
                             blocks: toRpcBlocks(blocksSnapshot),
                             delete_note_keys: keysToDelete
                         }));
@@ -827,7 +1081,7 @@ export const useCalendarStore = create<CalendarState>()(
                     hasUnsavedChanges: true,
                     pendingOps: [...state.pendingOps, async () => {
                         await requireUserId();
-                        must(await supabase.rpc('replace_schedule', { blocks: [], notes: {} }));
+                        must(await supabase.rpc('save_schedule', { p_schedule_id: state.activeScheduleId, blocks: [], notes: {} }));
                     }]
                 }
             }),
@@ -868,31 +1122,25 @@ export const useCalendarStore = create<CalendarState>()(
 
             removeLabel: async (id) => {
                 set((state) => {
-                    const removedBlocks = state.rawBlocks.filter(b => b.label_id === id);
-                    const newRawBlocks = state.rawBlocks.filter(b => b.label_id !== id);
+                    // The label disappears from every schedule, not only the one on screen.
+                    const active = stripLabel({ blocks: state.rawBlocks, notes: state.rawNotes }, id);
+                    const noteKeysToDelete = active.removedNoteKeys.map(key => dbNoteKey(state.activeScheduleId, key));
 
-                    // Notes that lived inside the removed blocks go away with them.
-                    const newRawNotes = { ...state.rawNotes };
-                    const noteKeysToDelete: string[] = [];
-                    Object.keys(newRawNotes).forEach(rawNoteKey => {
-                        const dashIdx = rawNoteKey.indexOf('-');
-                        const nDay = parseInt(rawNoteKey.substring(0, dashIdx));
-                        const nMin = parseInt(rawNoteKey.substring(dashIdx + 1));
-                        const inside = removedBlocks.some(b =>
-                            b.day_index === nDay && nMin >= b.start_minute && nMin < b.start_minute + b.duration_minutes
-                        );
-                        if (inside) {
-                            noteKeysToDelete.push(rawNoteKey);
-                            delete newRawNotes[rawNoteKey];
-                        }
+                    const otherSchedules: Record<string, ScheduleData> = {};
+                    Object.keys(state.otherSchedules).forEach(key => {
+                        const stripped = stripLabel(state.otherSchedules[key], id);
+                        otherSchedules[key] = { blocks: stripped.blocks, notes: stripped.notes };
+                        const ownerId = key === MAIN_SCHEDULE_KEY ? null : key;
+                        stripped.removedNoteKeys.forEach(noteKey => noteKeysToDelete.push(dbNoteKey(ownerId, noteKey)));
                     });
 
-                    const { schedule: newSchedule, instanceNotes: newInstanceNotes } = generateUIState(state.config, newRawBlocks, newRawNotes);
+                    const { schedule: newSchedule, instanceNotes: newInstanceNotes } = generateUIState(state.config, active.blocks, active.notes);
 
                     return {
                         labels: state.labels.filter(l => l.id !== id),
-                        rawBlocks: newRawBlocks,
-                        rawNotes: newRawNotes,
+                        rawBlocks: active.blocks,
+                        rawNotes: active.notes,
+                        otherSchedules,
                         schedule: newSchedule,
                         instanceNotes: newInstanceNotes,
                         hasUnsavedChanges: true,
@@ -938,6 +1186,7 @@ export const useCalendarStore = create<CalendarState>()(
                         newRawNotes[key] = notes;
                     }
                     const { instanceNotes: newInstanceNotes } = generateUIState(state.config, state.rawBlocks, newRawNotes);
+                    const storedKey = dbNoteKey(state.activeScheduleId, key); // the note belongs to the schedule on screen
 
                     return {
                         rawNotes: newRawNotes,
@@ -951,10 +1200,10 @@ export const useCalendarStore = create<CalendarState>()(
                             if (isBlank) {
                                 must(await supabase.from('instance_notes')
                                     .delete()
-                                    .match({ user_id: userId, key }));
+                                    .match({ user_id: userId, key: storedKey }));
                             } else {
                                 must(await supabase.from('instance_notes')
-                                    .upsert({ user_id: userId, key, content: notes }, { onConflict: 'user_id,key' }));
+                                    .upsert({ user_id: userId, key: storedKey, content: notes }, { onConflict: 'user_id,key' }));
                             }
                         }]
                     };
@@ -1219,13 +1468,18 @@ export const useCalendarStore = create<CalendarState>()(
                     Object.keys(state.goalChecks).forEach(key => {
                         if (!key.startsWith(prefix)) goalChecks[key] = true;
                     });
+                    const goalNotes: Record<string, string> = {};
+                    Object.keys(state.goalNotes).forEach(key => {
+                        if (!key.startsWith(prefix)) goalNotes[key] = state.goalNotes[key];
+                    });
                     return {
                         goals: state.goals.filter(g => g.id !== id),
                         goalChecks,
+                        goalNotes,
                         hasUnsavedChanges: true,
                         pendingOps: [...state.pendingOps, async () => {
                             await requireUserId();
-                            // goal_checks rows go with it (on delete cascade)
+                            // goal_checks and goal_notes rows go with it (on delete cascade)
                             must(await supabase.from('goals').delete().eq('id', id));
                         }]
                     };
@@ -1258,14 +1512,43 @@ export const useCalendarStore = create<CalendarState>()(
                 });
             },
 
+            setGoalNote: (id, dayKey, note) => {
+                const text = note.trim();
+                set((state) => {
+                    if (!state.goals.some(g => g.id === id)) return {};
+                    const key = goalCheckKey(id, dayKey);
+                    if ((state.goalNotes[key] ?? '') === text) return {};
+                    const goalNotes = { ...state.goalNotes };
+                    if (text) goalNotes[key] = text;
+                    else delete goalNotes[key];
+                    return {
+                        goalNotes,
+                        hasUnsavedChanges: true,
+                        pendingOps: [...state.pendingOps, async () => {
+                            const userId = await requireUserId();
+                            if (text) {
+                                must(await supabase.from('goal_notes').upsert(
+                                    { goal_id: id, user_id: userId, day: dayKey, note: text, updated_at: new Date().toISOString() },
+                                    { onConflict: 'goal_id,day' }
+                                ));
+                            } else {
+                                must(await supabase.from('goal_notes').delete().match({ goal_id: id, day: dayKey }));
+                            }
+                        }]
+                    };
+                });
+            },
+
             loadGoalChecksForMonth: async (monthKey) => {
                 if (get().loadedGoalMonths.includes(monthKey)) return;
                 try {
                     await requireUserId();
                     const { from, to } = monthRange(monthKey);
                     const fetched = await fetchGoalChecks(from, to);
+                    const fetchedNotes = await fetchGoalNotes(from, to);
                     set((state) => state.loadedGoalMonths.includes(monthKey) ? {} : {
                         goalChecks: { ...checksOutside(state.goalChecks, from, to), ...fetched },
+                        goalNotes: { ...checksOutside(state.goalNotes, from, to), ...fetchedNotes },
                         loadedGoalMonths: [...state.loadedGoalMonths, monthKey]
                     });
                 } catch (error) {
@@ -1288,12 +1571,17 @@ export const useCalendarStore = create<CalendarState>()(
                         config: state.config,
                         schedule: state.schedule,
                         rawBlocks: state.rawBlocks,
+                        mainScheduleName: state.mainScheduleName,
+                        extraSchedules: state.extraSchedules,
+                        activeScheduleId: state.activeScheduleId,
+                        otherSchedules: state.otherSchedules,
                         labels: state.labels,
                         rawNotes: state.rawNotes,
                         instanceNotes: state.instanceNotes,
                         stories: state.stories,
                         goals: state.goals,
                         goalChecks: state.goalChecks,
+                        goalNotes: state.goalNotes,
                         isLocked: state.isLocked,
                         dailyNotes: state.dailyNotes
                     };
@@ -1307,6 +1595,8 @@ export const useCalendarStore = create<CalendarState>()(
 // Keep the draft in sync with every unsaved schedule/config/note edit.
 useCalendarStore.subscribe((state, prev) => {
     if (!state.hasUnsavedChanges) return;
+    // Switching schedules swaps rawBlocks without editing anything: the draft of the previous one stays as it is.
+    if (state.activeScheduleId !== prev.activeScheduleId) return;
     if (state.rawBlocks === prev.rawBlocks && state.rawNotes === prev.rawNotes && state.config === prev.config) return;
-    writeDraft({ config: state.config, rawBlocks: state.rawBlocks, rawNotes: state.rawNotes });
+    writeDraft({ config: state.config, rawBlocks: state.rawBlocks, rawNotes: state.rawNotes, scheduleId: state.activeScheduleId });
 });

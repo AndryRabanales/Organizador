@@ -1,4 +1,5 @@
-import { useCalendarStore, DEFAULT_LABELS, localDayKey } from '../store/calendarStore';
+import { useCalendarStore, DEFAULT_LABELS, localDayKey, scheduleKey } from '../store/calendarStore';
+import { ScheduleTabs } from './ScheduleTabs';
 import { GoalsPanel } from './GoalsPanel';
 import type { GoalsMode } from './GoalsPanel';
 import { Button } from './Button';
@@ -8,6 +9,10 @@ import { supabase } from '../lib/supabase';
 import { WordEditor } from './WordEditor';
 
 import { useLanguage } from '../hooks/useLanguage';
+
+// Stable values for the read-only columns of the other schedules (single-day view)
+const NO_STORIES: any[] = [];
+const noop = () => { };
 
 // Optimizing Cell Performance
 interface CalendarCellProps {
@@ -146,7 +151,7 @@ const CalendarCell = memo(({
 
 export function SmartCalendar() {
     const { t, days: DAYS } = useLanguage();
-    const { config, rawBlocks, schedule, labels, isLocked, instanceNotes, stories, setConfig, setCellsBatch, clearSchedule, addLabel, removeLabel, updateLabelNotes, updateInstanceNote, toggleLock, addTab, closeTab, restoreTab, deleteTabForever, updateCustomTab, reorderTabs, addStory, updateStory, removeStory, hasUnsavedChanges, saveChanges, discardChanges, syncError, authExpired, pendingDraft, restoreDraft, discardDraft, signOutForReauth } = useCalendarStore();
+    const { config, rawBlocks, rawNotes, mainScheduleName, extraSchedules, activeScheduleId, otherSchedules, schedule, labels, isLocked, instanceNotes, stories, setConfig, setCellsBatch, clearSchedule, addLabel, removeLabel, updateLabelNotes, updateInstanceNote, toggleLock, addTab, closeTab, restoreTab, deleteTabForever, updateCustomTab, reorderTabs, addStory, updateStory, removeStory, hasUnsavedChanges, saveChanges, discardChanges, syncError, authExpired, pendingDraft, restoreDraft, discardDraft, signOutForReauth } = useCalendarStore();
     const [selectedBrush, setSelectedBrush] = useState<string>(DEFAULT_LABELS[0].id);
     const [editingLabelId, setEditingLabelId] = useState<string | null>(null);
     const [editingCellKey, setEditingCellKey] = useState<string | null>(null);
@@ -234,7 +239,6 @@ export function SmartCalendar() {
         localStorage.setItem('smartCalendarSection', section);
         localStorage.setItem('smartCalendarGoalsMode', goalsMode);
     }, [section, goalsMode]);
-    const goToGoalsEdit = useCallback(() => setGoalsMode('edit'), []);
 
     // --- APP MODES (View -> Edit -> Focus) ---
     const [appMode, setAppMode] = useState<'view' | 'edit' | 'focus'>(() => {
@@ -382,39 +386,69 @@ export function SmartCalendar() {
     }, [appMode, config.startHour, config.endHour]);
 
     // Current Block Info Calculation
-    const currentBlockInfo = useMemo(() => {
-        if (appMode !== 'focus') return null;
+    // Every schedule as a column for the single-day view: the main one first, then the extras.
+    // The schedule on screen lives in rawBlocks / rawNotes; the others are parked in otherSchedules.
+    const scheduleColumns = useMemo(() => {
+        const all: { id: string | null; name: string }[] = [
+            { id: null, name: mainScheduleName || t('mySchedule') },
+            ...extraSchedules.map(s => ({ id: s.id, name: s.name }))
+        ];
+        return all.map(s => {
+            const isActive = s.id === activeScheduleId;
+            const data = isActive ? { blocks: rawBlocks, notes: rawNotes } : (otherSchedules[scheduleKey(s.id)] ?? { blocks: [], notes: {} });
+            return { key: scheduleKey(s.id), id: s.id, name: s.name, isActive, blocks: data.blocks, notes: data.notes };
+        });
+    }, [mainScheduleName, extraSchedules, activeScheduleId, otherSchedules, rawBlocks, rawNotes, t]);
+
+    // With more than one schedule, the single-day view shows them side by side (today, one column each)
+    const showAllSchedules = appMode === 'focus' && scheduleColumns.length > 1;
+
+    // What is happening right now, one entry per schedule shown (the info cards over the time arrow)
+    const focusInfos = useMemo(() => {
+        if (appMode !== 'focus') return [];
 
         const currentMinutes = now.getHours() * 60 + now.getMinutes();
         const startMinutes = config.startHour * 60 + config.startMinute; // ← include startMinute
         const endMinutes = config.endHour * 60 + config.endMinute;
 
         // Ensure within bounds
-        if (currentMinutes < startMinutes || currentMinutes > endMinutes) return null;
+        if (currentMinutes < startMinutes || currentMinutes > endMinutes) return [];
 
         const slotIndex = Math.floor((currentMinutes - startMinutes) / config.stepMinutes);
-        const cellKey = `${currentDayIndex}-${slotIndex}`;
-        const labelId = schedule[cellKey];
+        const slotStart = startMinutes + (slotIndex * config.stepMinutes);
+        const slotEnd = slotStart + config.stepMinutes;
 
-        const label = labels.find(l => l.id === labelId);
+        return scheduleColumns.map(col => {
+            // Same rule as the grid: the last block touching the current slot is the one shown
+            const touching = col.blocks.filter(b =>
+                b.day_index === currentDayIndex && b.start_minute < slotEnd && (b.start_minute + b.duration_minutes) > slotStart
+            );
+            const block = touching[touching.length - 1];
+            const label = block ? labels.find(l => l.id === block.label_id) : undefined;
 
-        // If no label, return a "Free Time" placeholder so the bubble STILL appears (User confirmation)
-        if (!labelId || !label) {
+            // If no label, return a "Free Time" placeholder so the bubble STILL appears (User confirmation)
+            if (!label) {
+                return {
+                    key: col.key,
+                    scheduleName: col.name,
+                    label: { name: t('freeTime') || "Free Time", color: "#94a3b8" } as any, // Mock label
+                    globalNote: null,
+                    instanceNote: null,
+                    isPlaceholder: true
+                };
+            }
+
+            // Notes are keyed as "dayIndex-absoluteMinute" (not slotIndex)
             return {
-                label: { name: t('freeTime') || "Free Time", color: "#94a3b8" } as any, // Mock label
-                globalNote: null,
-                instanceNote: null,
-                isPlaceholder: true
+                key: col.key,
+                scheduleName: col.name,
+                label,
+                globalNote: label.notes,
+                instanceNote: col.notes[`${currentDayIndex}-${slotStart}`],
+                isPlaceholder: false
             };
-        }
-
-        // Get notes — instanceNotes are keyed as "dayIndex-absoluteMinute" (not slotIndex)
-        const globalNote = label.notes;
-        const slotAbsoluteMin = startMinutes + (slotIndex * config.stepMinutes);
-        const instanceNote = instanceNotes[`${currentDayIndex}-${slotAbsoluteMin}`];
-
-        return { label, globalNote, instanceNote, isPlaceholder: false };
-    }, [appMode, now, config, schedule, labels, instanceNotes, currentDayIndex, t]);
+        });
+    }, [appMode, now, config, scheduleColumns, labels, currentDayIndex, t]);
 
     const handleAddStory = () => {
         if (newStoryTitle.trim()) {
@@ -1107,17 +1141,29 @@ export function SmartCalendar() {
                     </div>
                 </div>
 
-                {/* Grid */}
+                {/* Schedule tabs: whose week is on screen (hidden in the single-day view, which shows them all) */}
+                {section === 'schedule' && appMode !== 'focus' && (
+                    <div className="flex-none px-3 py-1.5 z-20">
+                        <ScheduleTabs editable={!isLocked} />
+                    </div>
+                )}
+
                 {/* Grid */}
                 <div ref={containerRef} className="flex-1 overflow-auto p-0 pt-0 custom-scrollbar overscroll-x-none">
                     {/* GOALS AREA: replaces the schedule grid while the switch is on "Metas" */}
                     {section === 'goals' && (
-                        <GoalsPanel mode={goalsMode} todayKey={localDayKey(now)} onCreateRequest={goToGoalsEdit} />
+                        <GoalsPanel mode={goalsMode} todayKey={localDayKey(now)} onModeChange={setGoalsMode} />
                     )}
                     <div ref={panelRef} className={clsx(
                         "glass-panel p-1 relative select-none transition-all duration-500 mb-16",
                         section === 'goals' && "hidden", // The grid stays mounted (refs/measurements) but out of view
-                        appMode === 'focus' ? "w-[75%] max-w-[280px] mx-auto shadow-2xl ring-1 ring-slate-900/5 bg-white rounded-xl my-4" : "w-full max-w-none mx-auto"
+                        appMode === 'focus'
+                            ? clsx(
+                                // Wider when several schedules share the day
+                                showAllSchedules ? (scheduleColumns.length > 2 ? "w-[98%] max-w-[640px]" : "w-[94%] max-w-[460px]") : "w-[75%] max-w-[280px]",
+                                "mx-auto shadow-2xl ring-1 ring-slate-900/5 bg-white rounded-xl my-4"
+                            )
+                            : "w-full max-w-none mx-auto"
                     )}>
                         {/* Real-time Arrow */}
                         {isTimeVisible && (
@@ -1134,9 +1180,14 @@ export function SmartCalendar() {
                                 <div className="flex-1 h-0.5 bg-emerald-500/50 shadow-[0_0_10px_rgba(16,185,129,0.3)]"></div>
 
                                 {/* FOCUS INFO CARD (Bubble) */}
-                                {appMode === 'focus' && showFocusInfo && currentBlockInfo && (
-                                    <div className="absolute left-16 right-2 bottom-6 pointer-events-auto animate-in fade-in slide-in-from-bottom-2 duration-500">
-                                        <div className="bg-white/95 backdrop-blur-xl border border-emerald-100 shadow-xl rounded-2xl p-3 relative ring-1 ring-emerald-500/20">
+                                {appMode === 'focus' && showFocusInfo && focusInfos.length > 0 && (
+                                    <div className="absolute left-16 right-2 bottom-6 pointer-events-auto flex items-end gap-1.5 animate-in fade-in slide-in-from-bottom-2 duration-500">
+                                        {focusInfos.map(currentBlockInfo => (
+                                        <div key={currentBlockInfo.key} className={clsx("flex-1 min-w-0 bg-white/95 backdrop-blur-xl border border-emerald-100 shadow-xl rounded-2xl relative ring-1 ring-emerald-500/20", focusInfos.length > 1 ? "p-2" : "p-3")}>
+                                            {/* Whose schedule this card is about */}
+                                            {focusInfos.length > 1 && (
+                                                <div className="text-[9px] font-mono font-bold uppercase tracking-wider text-slate-400 mb-1 truncate">{currentBlockInfo.scheduleName}</div>
+                                            )}
                                             {/* Close Button */}
                                             <button
                                                 onClick={() => setShowFocusInfo(false)}
@@ -1181,19 +1232,27 @@ export function SmartCalendar() {
                                             {/* Little Triangle Pointer */}
                                             <div className="absolute -bottom-1.5 left-4 w-3 h-3 bg-white border-b border-r border-emerald-100 rotate-45 shadow-sm"></div>
                                         </div>
+                                        ))}
                                     </div>
                                 )}
                             </div>
                         )}
 
                         <div className="overflow-x-auto relative z-10 overscroll-x-none">
-                            <table className="w-full text-sm border-collapse">
+                            <table className={clsx("w-full text-sm border-collapse", showAllSchedules && "table-fixed")}>
                                 <thead>
                                     <tr>
                                         <th className="py-2 px-0 text-center w-10 text-slate-500 font-mono text-[9px] bg-white/90 backdrop-blur border-b border-slate-200">{t('time')}</th>
+                                        {/* Single-day view with several schedules: one column per schedule, all of them today */}
+                                        {showAllSchedules && scheduleColumns.map(col => (
+                                            <th key={col.key} className="py-1 px-1 text-center border-b border-l border-l-emerald-100 backdrop-blur text-emerald-700 bg-emerald-50 border-emerald-500 shadow-[0_0_15px_rgba(16,185,129,0.1)]">
+                                                <div className="text-[9px] font-mono font-normal uppercase leading-3 opacity-70">{DAYS[currentDayIndex]}</div>
+                                                <div className="text-base font-bold tracking-tighter leading-5 truncate">{col.name}</div>
+                                            </th>
+                                        ))}
                                         {DAYS.map((day, index) => {
-                                            // Focus Mode: Show ONLY current day
-                                            if (appMode === 'focus' && index !== currentDayIndex) return null;
+                                            // Focus Mode: Show ONLY current day (nothing here when every schedule has its own column)
+                                            if (appMode === 'focus' && (showAllSchedules || index !== currentDayIndex)) return null;
 
                                             return (
                                                 <th key={day} className={clsx(
@@ -1213,9 +1272,40 @@ export function SmartCalendar() {
                                             <td className="py-2 px-0 text-center text-slate-500 font-mono text-[9px] border-r border-slate-200 relative group/time">
                                                 {slot.label}
                                             </td>
+                                            {/* Single-day view with several schedules: today's cell of each schedule (read-only) */}
+                                            {showAllSchedules && scheduleColumns.map(col => {
+                                                const cellStartMins = slot.totalMinutes;
+                                                const cellEndMins = cellStartMins + config.stepMinutes;
+                                                const cellBlocks = col.blocks.filter(b =>
+                                                    b.day_index === currentDayIndex &&
+                                                    b.start_minute < cellEndMins &&
+                                                    (b.start_minute + b.duration_minutes) > cellStartMins
+                                                );
+                                                return (
+                                                    <CalendarCell
+                                                        key={col.key}
+                                                        colIndex={currentDayIndex}
+                                                        rowIndex={rowIndex}
+                                                        cellBlocks={cellBlocks}
+                                                        labels={labels}
+                                                        isSelected={false}
+                                                        isLocked={true}
+                                                        appDay={appDay}
+                                                        stories={col.id === null ? stories : NO_STORIES}
+                                                        slotTotalMinutes={slot.totalMinutes}
+                                                        stepMinutes={config.stepMinutes}
+                                                        activeBrushObj={undefined}
+                                                        t={t}
+                                                        onMouseDown={noop}
+                                                        onMouseEnter={noop}
+                                                        onNoteClick={noop}
+                                                        onStoryClick={handleStoryClick}
+                                                    />
+                                                );
+                                            })}
                                             {DAYS.map((_, colIndex) => {
-                                                // Focus Mode: Show ONLY current day
-                                                if (appMode === 'focus' && colIndex !== currentDayIndex) return null;
+                                                // Focus Mode: Show ONLY current day (nothing here when every schedule has its own column)
+                                                if (appMode === 'focus' && (showAllSchedules || colIndex !== currentDayIndex)) return null;
 
                                                 const cellStartMins = slot.totalMinutes;
                                                 const cellEndMins = cellStartMins + config.stepMinutes;

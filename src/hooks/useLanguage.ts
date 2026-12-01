@@ -91,7 +91,19 @@ const LOCALE_DATA = {
         goalsEmpty: 'No goals yet.',
         goalsFromLabels: 'From your labels',
         prevMonth: 'Previous month',
-        nextMonth: 'Next month'
+        nextMonth: 'Next month',
+        goalNote: 'Note',
+        goalNotePlaceholder: 'What did you do? Write the details...',
+        today: 'Today',
+        openDay: 'Open this day',
+        goalsMonthHint: 'Tap a day number to open that day and its notes.',
+        schedules: 'Schedules',
+        mySchedule: 'My schedule',
+        addSchedule: 'New schedule',
+        renameSchedule: 'Rename schedule',
+        deleteSchedule: 'Delete schedule',
+        confirmDeleteSchedule: 'Delete this schedule and all of its blocks?',
+        scheduleNamePlaceholder: 'Name (e.g. Partner)'
     },
     es: {
         // Days
@@ -181,7 +193,19 @@ const LOCALE_DATA = {
         goalsEmpty: 'Aún no hay metas.',
         goalsFromLabels: 'Desde tus etiquetas',
         prevMonth: 'Mes anterior',
-        nextMonth: 'Mes siguiente'
+        nextMonth: 'Mes siguiente',
+        goalNote: 'Nota',
+        goalNotePlaceholder: '¿Qué hiciste? Escribe el detalle...',
+        today: 'Hoy',
+        openDay: 'Abrir este día',
+        goalsMonthHint: 'Toca el número de un día para abrirlo y ver sus notas.',
+        schedules: 'Horarios',
+        mySchedule: 'Mi horario',
+        addSchedule: 'Nuevo horario',
+        renameSchedule: 'Renombrar horario',
+        deleteSchedule: 'Eliminar horario',
+        confirmDeleteSchedule: '¿Eliminar este horario y todos sus bloques?',
+        scheduleNamePlaceholder: 'Nombre (ej. Pareja)'
     }
 };
 

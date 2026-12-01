@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import clsx from 'clsx';
 import { useCalendarStore, goalCheckKey, localDayKey } from '../store/calendarStore';
 import { useLanguage } from '../hooks/useLanguage';
@@ -25,8 +25,8 @@ interface GoalsPanelProps {
     mode: GoalsMode;
     /** Local date key (YYYY-MM-DD) of today. */
     todayKey: string;
-    /** Called when an empty view offers to go create goals. */
-    onCreateRequest: () => void;
+    /** Lets a view move to another section (empty state -> create, month table -> a day). */
+    onModeChange: (mode: GoalsMode) => void;
 }
 
 function parseDayKey(key: string): Date {
@@ -74,25 +74,45 @@ function EmptyGoals({ onCreateRequest }: { onCreateRequest: () => void }) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. DAY: the vertical checklist for one day of the current week (Mon-Sun)
+// 1. DAY: the vertical checklist for one day, with its Monday-to-Sunday week on top
 // ---------------------------------------------------------------------------
-function GoalsDay({ rows, todayKey, onCreateRequest }: { rows: GoalRow[]; todayKey: string; onCreateRequest: () => void }) {
+interface GoalsDayProps {
+    rows: GoalRow[];
+    todayKey: string;
+    /** The day being shown (never in the future). */
+    selectedDay: string;
+    onSelectDay: (dayKey: string) => void;
+    onCreateRequest: () => void;
+}
+
+function GoalsDay({ rows, todayKey, selectedDay, onSelectDay, onCreateRequest }: GoalsDayProps) {
     const { t, days, language } = useLanguage();
     const goalChecks = useCalendarStore(state => state.goalChecks);
+    const goalNotes = useCalendarStore(state => state.goalNotes);
     const toggleGoalCheck = useCalendarStore(state => state.toggleGoalCheck);
+    const setGoalNote = useCalendarStore(state => state.setGoalNote);
+    const loadGoalChecksForMonth = useCalendarStore(state => state.loadGoalChecksForMonth);
 
-    // The picked day only holds while "today" stays the same; at midnight the view follows the new day.
-    const [picked, setPicked] = useState({ day: todayKey, today: todayKey });
-    const selectedDay = picked.today === todayKey ? picked.day : todayKey;
+    // Which goal has its note editor open (it closes by itself when the day changes)
+    const [openNote, setOpenNote] = useState<{ id: string; day: string } | null>(null);
+    const openNoteId = openNote && openNote.day === selectedDay ? openNote.id : null;
 
     const week = useMemo(() => {
-        const today = parseDayKey(todayKey);
-        const mondayOffset = (today.getDay() + 6) % 7; // 0 = Monday
+        const selected = parseDayKey(selectedDay);
+        const mondayOffset = (selected.getDay() + 6) % 7; // 0 = Monday
         return days.map((name, index) => {
-            const date = new Date(today.getFullYear(), today.getMonth(), today.getDate() + index - mondayOffset);
+            const date = new Date(selected.getFullYear(), selected.getMonth(), selected.getDate() + index - mondayOffset);
             return { key: localDayKey(date), name, number: date.getDate() };
         });
-    }, [todayKey, days]);
+    }, [selectedDay, days]);
+
+    // An older week (opened from the month table) may reach into a month that is not loaded yet
+    const firstMonth = week[0].key.slice(0, 7);
+    const lastMonth = week[6].key.slice(0, 7);
+    useEffect(() => {
+        void loadGoalChecksForMonth(firstMonth);
+        if (lastMonth !== firstMonth) void loadGoalChecksForMonth(lastMonth);
+    }, [firstMonth, lastMonth, loadGoalChecksForMonth]);
 
     const doneOn = (dayKey: string) => rows.filter(r => goalChecks[goalCheckKey(r.id, dayKey)]).length;
     const doneCount = doneOn(selectedDay);
@@ -103,7 +123,16 @@ function GoalsDay({ rows, todayKey, onCreateRequest }: { rows: GoalRow[]; todayK
         <div className={clsx(CARD, CARD_NARROW)}>
             <div className={CARD_HEADER}>
                 <h2 className="text-lg font-bold tracking-tighter">{t('goals')}</h2>
-                <span className="font-mono text-[10px] font-bold whitespace-nowrap">
+                <span className="flex items-center gap-1.5 font-mono text-[10px] font-bold whitespace-nowrap">
+                    {selectedDay !== todayKey && (
+                        <button
+                            type="button"
+                            onClick={() => onSelectDay(todayKey)}
+                            className="px-1.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white uppercase tracking-wider transition-colors"
+                        >
+                            {t('today')}
+                        </button>
+                    )}
                     {selectedLabel} · {doneCount}/{rows.length}
                 </span>
             </div>
@@ -120,7 +149,7 @@ function GoalsDay({ rows, todayKey, onCreateRequest }: { rows: GoalRow[]; todayK
                             key={day.key}
                             disabled={isFuture}
                             aria-pressed={day.key === selectedDay}
-                            onClick={() => setPicked({ day: day.key, today: todayKey })}
+                            onClick={() => onSelectDay(day.key)}
                             className={clsx(
                                 "flex-1 flex flex-col items-center gap-0.5 pt-1 pb-1.5 border-b-2 transition-colors",
                                 isToday ? "text-emerald-700 bg-emerald-50" : "text-slate-600 hover:bg-slate-100",
@@ -150,37 +179,82 @@ function GoalsDay({ rows, todayKey, onCreateRequest }: { rows: GoalRow[]; todayK
             {rows.length === 0 ? <EmptyGoals onCreateRequest={onCreateRequest} /> : (
                 <ul>
                     {rows.map(row => {
-                        const done = !!goalChecks[goalCheckKey(row.id, selectedDay)];
+                        const key = goalCheckKey(row.id, selectedDay);
+                        const done = !!goalChecks[key];
+                        const note = goalNotes[key] ?? '';
+                        const isNoteOpen = openNoteId === row.id;
                         return (
                             <li
                                 key={row.id}
                                 className="border-b border-slate-200 last:border-b-0 border-l-2 transition-colors duration-300"
                                 style={{ borderLeftColor: row.color, backgroundColor: done ? 'transparent' : `${row.color}18` }}
                             >
-                                <button
-                                    type="button"
-                                    role="checkbox"
-                                    aria-checked={done}
-                                    onClick={() => toggleGoalCheck(row.id, selectedDay)}
-                                    className="w-full flex items-center gap-2.5 min-h-10 pl-2 pr-2 py-1.5 text-left transition-transform active:scale-[0.99]"
-                                >
-                                    <span
-                                        className="flex-none w-4 h-4 rounded-[3px] border-2 flex items-center justify-center transition-colors"
-                                        style={{ borderColor: row.color, backgroundColor: done ? row.color : '#ffffff' }}
+                                <div className="flex items-stretch">
+                                    <button
+                                        type="button"
+                                        role="checkbox"
+                                        aria-checked={done}
+                                        onClick={() => toggleGoalCheck(row.id, selectedDay)}
+                                        className="flex-1 min-w-0 flex items-start gap-2.5 min-h-10 pl-2 pr-1 py-3 text-left transition-transform active:scale-[0.99]"
                                     >
-                                        {done && (
-                                            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={4} stroke="currentColor" className="w-3 h-3 text-white">
-                                                <path strokeLinecap="round" strokeLinejoin="round" d="M4.5 12.75l6 6 9-13.5" />
-                                            </svg>
+                                        <span
+                                            className="flex-none w-4 h-4 rounded-[3px] border-2 flex items-center justify-center transition-colors"
+                                            style={{ borderColor: row.color, backgroundColor: done ? row.color : '#ffffff' }}
+                                        >
+                                            {done && (
+                                                <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={4} stroke="currentColor" className="w-3 h-3 text-white">
+                                                    <path strokeLinecap="round" strokeLinejoin="round" d="M4.5 12.75l6 6 9-13.5" />
+                                                </svg>
+                                            )}
+                                        </span>
+                                        <span className="flex-1 min-w-0">
+                                            <span className={clsx(
+                                                "block text-xs font-medium tracking-tight leading-4 break-words transition-colors",
+                                                done ? "line-through text-slate-400" : "text-slate-700"
+                                            )}>
+                                                {row.name}
+                                            </span>
+                                            {/* Saved note, shown under the name while its editor is closed */}
+                                            {note && !isNoteOpen && (
+                                                <span className="block mt-1 text-[10px] leading-[14px] text-slate-500 whitespace-pre-line break-words line-clamp-3">
+                                                    {note}
+                                                </span>
+                                            )}
+                                        </span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        aria-expanded={isNoteOpen}
+                                        aria-label={`${t('goalNote')}: ${row.name}`}
+                                        title={t('goalNote')}
+                                        onClick={() => setOpenNote(isNoteOpen ? null : { id: row.id, day: selectedDay })}
+                                        className={clsx(
+                                            "flex-none px-3 transition-colors",
+                                            isNoteOpen ? "text-emerald-600" : note ? "text-slate-600 hover:text-slate-900" : "text-slate-400/70 hover:text-slate-600"
                                         )}
-                                    </span>
-                                    <span className={clsx(
-                                        "text-xs font-medium tracking-tight leading-4 break-words min-w-0 transition-colors",
-                                        done ? "line-through text-slate-400" : "text-slate-700"
-                                    )}>
-                                        {row.name}
-                                    </span>
-                                </button>
+                                    >
+                                        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-3 h-3">
+                                            <path d="m2.695 14.762-1.262 3.155a.5.5 0 0 0 .65.65l3.155-1.262a4 4 0 0 0 1.343-.886L17.5 5.501a2.121 2.121 0 0 0-3-3L3.58 13.419a4 4 0 0 0-.885 1.343Z" />
+                                        </svg>
+                                    </button>
+                                </div>
+
+                                {/* Note editor: plain text, saved when the field loses focus */}
+                                {isNoteOpen && (
+                                    <div className="px-2 pb-2">
+                                        <textarea
+                                            autoFocus
+                                            rows={3}
+                                            maxLength={2000}
+                                            defaultValue={note}
+                                            placeholder={t('goalNotePlaceholder')}
+                                            aria-label={`${t('goalNote')}: ${row.name}`}
+                                            // 16px on phones so iOS does not zoom the page when the field gets focus
+                                            className="block w-full bg-white border border-slate-200 rounded-lg px-2 py-1.5 text-base sm:text-xs leading-5 sm:leading-4 text-slate-700 placeholder:text-slate-400 outline-none resize-none focus:border-emerald-500 transition-colors shadow-inner"
+                                            onBlur={(e) => setGoalNote(row.id, selectedDay, e.currentTarget.value)}
+                                        />
+                                    </div>
+                                )}
                             </li>
                         );
                     })}
@@ -366,9 +440,10 @@ function GoalsEdit({ rows }: { rows: GoalRow[] }) {
 // ---------------------------------------------------------------------------
 // 3. MONTH: the whole journey, goals (rows) x days of the month (columns)
 // ---------------------------------------------------------------------------
-function GoalsMonth({ rows, todayKey, onCreateRequest }: { rows: GoalRow[]; todayKey: string; onCreateRequest: () => void }) {
+function GoalsMonth({ rows, todayKey, onCreateRequest, onOpenDay }: { rows: GoalRow[]; todayKey: string; onCreateRequest: () => void; onOpenDay: (dayKey: string) => void }) {
     const { t, days, language } = useLanguage();
     const goalChecks = useCalendarStore(state => state.goalChecks);
+    const goalNotes = useCalendarStore(state => state.goalNotes);
     const toggleGoalCheck = useCalendarStore(state => state.toggleGoalCheck);
     const loadGoalChecksForMonth = useCalendarStore(state => state.loadGoalChecksForMonth);
 
@@ -446,8 +521,17 @@ function GoalsMonth({ rows, todayKey, onCreateRequest }: { rows: GoalRow[]; toda
                                             day.weekday === 0 && day.number !== 1 && "border-l border-l-slate-300"
                                         )}
                                     >
-                                        <div className="text-[8px] font-mono uppercase leading-3">{days[day.weekday].charAt(0)}</div>
-                                        <div className={clsx("text-[10px] leading-3", day.isToday ? "font-bold" : "font-medium")}>{day.number}</div>
+                                        <button
+                                            type="button"
+                                            disabled={day.isFuture}
+                                            onClick={() => onOpenDay(day.key)}
+                                            title={t('openDay')}
+                                            aria-label={`${t('openDay')}: ${day.number}`}
+                                            className="w-full flex flex-col items-center hover:text-emerald-600 transition-colors disabled:hover:text-inherit disabled:cursor-default"
+                                        >
+                                            <span className="text-[8px] font-mono uppercase leading-3">{days[day.weekday].charAt(0)}</span>
+                                            <span className={clsx("text-[10px] leading-3", day.isToday ? "font-bold" : "font-medium")}>{day.number}</span>
+                                        </button>
                                     </th>
                                 ))}
                             </tr>
@@ -468,6 +552,7 @@ function GoalsMonth({ rows, todayKey, onCreateRequest }: { rows: GoalRow[]; toda
                                         </td>
                                         {monthDays.map(day => {
                                             const done = !!goalChecks[goalCheckKey(row.id, day.key)];
+                                            const note = goalNotes[goalCheckKey(row.id, day.key)];
                                             return (
                                                 <td
                                                     key={day.key}
@@ -482,16 +567,20 @@ function GoalsMonth({ rows, todayKey, onCreateRequest }: { rows: GoalRow[]; toda
                                                         role="checkbox"
                                                         aria-checked={done}
                                                         aria-label={`${row.name}, ${day.number}`}
+                                                        title={note}
                                                         disabled={day.isFuture || !isLoaded}
                                                         onClick={() => toggleGoalCheck(row.id, day.key)}
                                                         className="w-7 h-8 flex items-center justify-center disabled:cursor-default"
                                                     >
                                                         <span
-                                                            className="w-3.5 h-3.5 rounded-[3px] border transition-colors"
+                                                            className="relative w-3.5 h-3.5 rounded-[3px] border transition-colors"
                                                             style={done
                                                                 ? { backgroundColor: row.color, borderColor: row.color }
                                                                 : { backgroundColor: 'transparent', borderColor: day.isFuture ? '#e2e8f0' : `${row.color}80` }}
-                                                        />
+                                                        >
+                                                            {/* This day has a note */}
+                                                            {note && <span className="absolute -top-1 -right-1 w-1.5 h-1.5 rounded-full bg-slate-700 ring-1 ring-white" />}
+                                                        </span>
                                                     </button>
                                                 </td>
                                             );
@@ -503,6 +592,9 @@ function GoalsMonth({ rows, todayKey, onCreateRequest }: { rows: GoalRow[]; toda
                     </table>
                 </div>
             )}
+            {rows.length > 0 && (
+                <p className="text-[9px] text-slate-400 italic text-center px-2 pt-1.5 pb-0.5">{t('goalsMonthHint')}</p>
+            )}
         </div>
     );
 }
@@ -513,9 +605,21 @@ function GoalsMonth({ rows, todayKey, onCreateRequest }: { rows: GoalRow[]; toda
  * - edit:  where goals are created (from scratch or from a schedule label)
  * - month: the full month table, one arrow click per month
  */
-export const GoalsPanel = memo(function GoalsPanel({ mode, todayKey, onCreateRequest }: GoalsPanelProps) {
+export const GoalsPanel = memo(function GoalsPanel({ mode, todayKey, onModeChange }: GoalsPanelProps) {
     const rows = useGoalRows();
+
+    // The day on screen. A picked day only holds while "today" stays the same: at midnight the view follows the new day.
+    const [picked, setPicked] = useState({ day: todayKey, today: todayKey });
+    const selectedDay = picked.today === todayKey && picked.day <= todayKey ? picked.day : todayKey;
+    const selectDay = useCallback((day: string) => setPicked({ day, today: todayKey }), [todayKey]);
+
+    const goCreate = useCallback(() => onModeChange('edit'), [onModeChange]);
+    const openDay = useCallback((day: string) => {
+        setPicked({ day, today: todayKey });
+        onModeChange('day');
+    }, [todayKey, onModeChange]);
+
     if (mode === 'edit') return <GoalsEdit rows={rows} />;
-    if (mode === 'month') return <GoalsMonth rows={rows} todayKey={todayKey} onCreateRequest={onCreateRequest} />;
-    return <GoalsDay rows={rows} todayKey={todayKey} onCreateRequest={onCreateRequest} />;
+    if (mode === 'month') return <GoalsMonth rows={rows} todayKey={todayKey} onCreateRequest={goCreate} onOpenDay={openDay} />;
+    return <GoalsDay rows={rows} todayKey={todayKey} selectedDay={selectedDay} onSelectDay={selectDay} onCreateRequest={goCreate} />;
 });
